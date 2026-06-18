@@ -162,6 +162,28 @@ def _ensure_discord_mock() -> None:
             self.sku_id = sku_id
             self.callback = None
 
+    class _FakeTextInput:
+        def __init__(self, *, label=None, placeholder=None, required=True,
+                     style=None, max_length=None, **_):
+            self.label = label
+            self.placeholder = placeholder
+            self.required = required
+            self.style = style
+            self.max_length = max_length
+            self.value = ""
+
+    class _FakeModal:
+        def __init_subclass__(cls, *, title=None, **kwargs):
+            super().__init_subclass__(**kwargs)
+            cls.title = title
+
+        def __init__(self, *, custom_id=None, **_):
+            self.custom_id = custom_id
+            self.children = [
+                value for value in self.__class__.__dict__.values()
+                if isinstance(value, _FakeTextInput)
+            ]
+
     class _FakeSelectOption:
         def __init__(self, *, label=None, value=None, description=None, **_):
             self.label = label
@@ -173,8 +195,11 @@ def _ensure_discord_mock() -> None:
         View=_FakeView,
         Select=_FakeSelect,
         Button=_FakeButton,
+        Modal=_FakeModal,
+        TextInput=_FakeTextInput,
         button=lambda *a, **k: (lambda fn: fn),
     )
+    discord_mod.TextStyle = SimpleNamespace(paragraph="paragraph")
     discord_mod.ButtonStyle = SimpleNamespace(
         success=1, primary=2, secondary=2, danger=3,
         green=1, grey=2, blurple=2, red=3,

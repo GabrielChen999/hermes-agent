@@ -19,6 +19,8 @@ import subprocess
 import tempfile
 import threading
 import time
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from collections import defaultdict
 from contextlib import suppress
 from typing import Callable, Dict, List, Optional, Any, Tuple
@@ -26,6 +28,22 @@ from typing import Callable, Dict, List, Optional, Any, Tuple
 logger = logging.getLogger(__name__)
 
 VALID_THREAD_AUTO_ARCHIVE_MINUTES = {60, 1440, 4320, 10080}
+_ATTENDANCE_LEAVE_TYPE_OPTIONS = [
+    ("特別休假", "annual_leave"),
+    ("事假", "personal_leave"),
+    ("普通傷病假", "sick_leave"),
+    ("生理假", "menstrual_leave"),
+    ("家庭照顧假", "family_care_leave"),
+    ("婚假", "marriage_leave"),
+    ("喪假", "bereavement_leave"),
+    ("公假", "official_leave"),
+    ("公傷病假", "occupational_sick_leave"),
+    ("產假", "maternity_leave"),
+    ("安胎假", "pregnancy_rest_leave"),
+    ("產檢假", "prenatal_checkup_leave"),
+    ("陪產檢及陪產假", "paternity_or_prenatal_care_leave"),
+    ("其他", "other"),
+]
 _DISCORD_COMMAND_SYNC_POLICIES = {"safe", "bulk", "off"}
 _DISCORD_COMMAND_SYNC_STATE_SUBDIR = "gateway"
 _DISCORD_COMMAND_SYNC_STATE_FILENAME = "discord_command_sync_state.json"
@@ -968,6 +986,31 @@ class DiscordAdapter(BasePlatformAdapter):
                             return
 
                 await self._handle_message(message, role_authorized=_role_authorized)
+
+            @self._client.event
+            async def on_interaction(interaction):
+                # Handle BiMAP attendance component custom IDs before the
+                # generic discord.py view/command machinery. These component
+                # messages may be posted by scripts/cron via Discord REST, so
+                # they do not have an in-process View object registered.
+                try:
+                    handled = await adapter_self._handle_attendance_interaction(interaction)
+                    if handled:
+                        return
+                except Exception as exc:
+                    logger.exception("[Discord] Attendance interaction failed: %s", exc)
+                    try:
+                        if not interaction.response.is_done():
+                            await interaction.response.send_message(
+                                "考勤流程處理失敗，已標記需要人工確認。",
+                                ephemeral=True,
+                            )
+                    except Exception:
+                        pass
+                # Non-attendance interactions are left for discord.py's
+                # command tree / view dispatch machinery. The event hook is
+                # observational for those interactions.
+                return
 
             @self._client.event
             async def on_voice_state_update(member, before, after):
@@ -4336,6 +4379,472 @@ class DiscordAdapter(BasePlatformAdapter):
                         f"Direct error: {direct_error}. Fallback error: {fallback_error}"
                     )
                 }
+
+
+    # ------------------------------------------------------------------
+    # BiMAP attendance component runtime
+    # ------------------------------------------------------------------
+
+    _ATTENDANCE_ACTIONS = {
+        "attendance:daily_clock:v3": ("daily-clock", "daily_attendance", "今日打卡"),
+        "attendance:field_work:v3": ("field-work", "field_work", "外勤"),
+        "attendance:clock_in:v1": ("clock-in", "clock_in", "上班"),
+        "attendance:clock_out:v1": ("clock-out", "clock_out", "下班"),
+        "attendance:break_start:v1": ("break-start", "break_start", "休息開始"),
+        "attendance:break_end:v1": ("break-end", "break_end", "休息結束"),
+        "attendance:work_status:v1": ("work-status", "work_status", "遠端/外出"),
+    }
+
+    def _attendance_runtime(self):
+        """Load package-owned attendance runtime helpers."""
+        import importlib.util
+        runtime_path = _Path(os.getenv("BIMAP_ATTENDANCE_RUNTIME", "/opt/bimap-attendance/tools/attendance_runtime.py"))
+        spec = importlib.util.spec_from_file_location("bimap_attendance_runtime", str(runtime_path))
+        if spec is None or spec.loader is None:
+            raise RuntimeError(f"cannot load attendance runtime: {runtime_path}")
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _attendance_data_dir(self) -> _Path:
+        """Project-scoped append-only attendance log directory."""
+        return self._attendance_runtime().log_dir()
+
+    @staticmethod
+    def _attendance_now() -> datetime:
+        return datetime.now(ZoneInfo("Asia/Taipei"))
+
+    @staticmethod
+    def _attendance_iso(dt: datetime) -> str:
+        return dt.isoformat(timespec="seconds")
+
+    def _attendance_append_jsonl(self, filename: str, record: dict) -> None:
+        self._attendance_runtime().append_jsonl(filename, record)
+
+    def _attendance_read_events_for_day(self, *, employee_id: str, panel_date: str) -> list[dict]:
+        return self._attendance_runtime().read_events_for_day(employee_id=employee_id, panel_date=panel_date)
+
+    def _attendance_validate_action(self, *, employee_id: str, action: str, panel_date: str) -> tuple[bool, str | None]:
+        """Apply package attendance-basic rules against append-only events."""
+        runtime = self._attendance_runtime()
+        events = runtime.read_events_for_day(employee_id=employee_id, panel_date=panel_date)
+        ok, _code, message = runtime.validate_action(events, action)
+        return ok, message
+
+    def _attendance_validate_v3_action(self, *, employee_id: str, action: str, panel_date: str, now: datetime) -> tuple[bool, str | None]:
+        """Apply v3 daily attendance button rules."""
+        runtime = self._attendance_runtime()
+        events = runtime.read_events_for_day(employee_id=employee_id, panel_date=panel_date)
+        if action == "daily_attendance":
+            ok, _code, message = runtime.validate_daily_clock(events, now)
+            return ok, message
+        if action == "field_work":
+            ok, _code, message = runtime.validate_field_work(events, now)
+            return ok, message
+        return self._attendance_validate_action(employee_id=employee_id, action=action, panel_date=panel_date)
+
+    async def _handle_attendance_interaction(self, interaction: Any) -> bool:
+        """Handle BiMAP attendance buttons and modal submissions.
+
+        Returns True when the interaction belongs to the attendance runtime.
+        """
+        data = getattr(interaction, "data", None) or {}
+        custom_id = data.get("custom_id")
+        if not custom_id:
+            return False
+        if custom_id == "attendance:leave_request:v3":
+            await self._attendance_send_leave_type_select_v3(interaction)
+            return True
+        if custom_id in {"attendance:leave_type:v3", "attendance:correction_leave_type:v3"}:
+            values = data.get("values") or []
+            leave_type = str(values[0]) if values else ""
+            if custom_id == "attendance:correction_leave_type:v3":
+                await self._attendance_send_correction_modal_v3(interaction, mode="leave_required", leave_type=leave_type)
+            else:
+                await self._attendance_send_leave_modal_v3(interaction, leave_type=leave_type)
+            return True
+        if custom_id == "attendance:correction_late_type:v3":
+            values = data.get("values") or []
+            mode = str(values[0]) if values else "supervisor_explained"
+            if mode == "leave_required":
+                await self._attendance_send_leave_type_select_v3(interaction, source="correction_reason_select")
+            else:
+                await self._attendance_send_correction_modal_v3(interaction, mode=mode)
+            return True
+        if custom_id in {"attendance:correction_request:v1", "attendance:correction_request:v3"}:
+            if custom_id.endswith(":v3"):
+                await self._attendance_send_correction_late_type_select_v3(interaction)
+            else:
+                await self._attendance_send_correction_modal(interaction)
+            return True
+        if custom_id in {"attendance:correction_modal:v1", "attendance:leave_modal:v3"} or custom_id.startswith("attendance:correction_modal:v3"):
+            # Modal callbacks are handled by the Modal class. If Discord routes
+            # one here anyway, acknowledge fail-closed rather than creating a
+            # partial correction with missing fields.
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "表單資料不完整，請重新開啟申請表單後送出。",
+                    ephemeral=True,
+                )
+            return True
+        if custom_id not in self._ATTENDANCE_ACTIONS:
+            return False
+
+        _workflow_id, action, label = self._ATTENDANCE_ACTIONS[custom_id]
+        runtime = self._attendance_runtime()
+        now = self._attendance_now()
+        panel_date = now.date().isoformat()
+        employee_id = str(getattr(getattr(interaction, "user", None), "id", "") or "unknown")
+        employee_name = str(getattr(getattr(interaction, "user", None), "display_name", "") or getattr(getattr(interaction, "user", None), "name", "") or "")
+        if custom_id.endswith(":v3"):
+            ok, reason = self._attendance_validate_v3_action(employee_id=employee_id, action=action, panel_date=panel_date, now=now)
+        else:
+            ok, reason = self._attendance_validate_action(employee_id=employee_id, action=action, panel_date=panel_date)
+        if not ok:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(reason, ephemeral=True)
+            return True
+
+        message = getattr(interaction, "message", None)
+        channel = getattr(interaction, "channel", None)
+        guild = getattr(interaction, "guild", None)
+        panel_message_id = str(getattr(message, "id", "")) if message else ""
+        if action == "daily_attendance":
+            record = runtime.build_daily_attendance_event(
+                employee_id=employee_id,
+                now=now,
+                panel_message_id=panel_message_id,
+                discord_user_name=employee_name,
+            )
+        elif action == "field_work":
+            record = runtime.build_field_work_event(
+                employee_id=employee_id,
+                now=now,
+                panel_message_id=panel_message_id,
+                discord_user_name=employee_name,
+            )
+        else:
+            record = runtime.build_event_record(
+                employee_id=employee_id,
+                action=action,
+                now=now,
+                panel_date=panel_date,
+                panel_message_id=panel_message_id,
+                discord_user_name=employee_name,
+            )
+        record.setdefault("metadata", {})
+        record["metadata"].update({
+            "custom_id": custom_id,
+            "discord_channel_id": str(getattr(channel, "id", "")) if channel else "",
+            "discord_guild_id": str(getattr(guild, "id", "")) if guild else "",
+        })
+        runtime.append_jsonl("events.jsonl", record)
+        logger.info("[Discord] Attendance event recorded: %s %s", employee_id, action)
+        if not interaction.response.is_done():
+            if action in {"daily_attendance", "field_work"}:
+                reply = f"已完成{label}。今日預設記錄 8 小時工作 + 1 小時午休。"
+            else:
+                reply = f"已建立正式考勤紀錄：{label}（{self._attendance_iso(now)}）"
+            await interaction.response.send_message(
+                reply,
+                ephemeral=True,
+            )
+        return True
+
+    def _attendance_leave_type_label(self, leave_type: str) -> str:
+        for label, value in _ATTENDANCE_LEAVE_TYPE_OPTIONS:
+            if value == leave_type:
+                return label
+        return leave_type or "未選擇"
+
+    async def _attendance_send_leave_type_select_v3(self, interaction: Any, *, source: str = "leave_request") -> None:
+        if not DISCORD_AVAILABLE:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("Discord 選單 runtime 不可用，請改用文字請假申請。", ephemeral=True)
+            return
+
+        custom_id = "attendance:correction_leave_type:v3" if source == "correction_reason_select" else "attendance:leave_type:v3"
+        placeholder = "請選擇補打卡併附的假別" if source == "correction_reason_select" else "請選擇假別"
+        view = discord.ui.View(timeout=300)
+        select = discord.ui.Select(
+            custom_id=custom_id,
+            placeholder=placeholder,
+            min_values=1,
+            max_values=1,
+            options=[discord.SelectOption(label=label, value=value) for label, value in _ATTENDANCE_LEAVE_TYPE_OPTIONS],
+        )
+        view.add_item(select)
+        if source == "correction_reason_select":
+            message = "請先選擇這次補打卡併附的假別；下一步會開補打卡申請表單。送出後狀態仍為待處理。"
+        else:
+            message = "請先選擇假別；下一步會開請假申請表單。送出後狀態為待處理，不代表已核准。"
+        await interaction.response.send_message(message, view=view, ephemeral=True)
+
+    async def _attendance_send_leave_modal_v3(self, interaction: Any, *, source: str = "leave_request", leave_type: str = "") -> None:
+        if not DISCORD_AVAILABLE:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("Discord modal runtime 不可用，請改用文字請假申請。", ephemeral=True)
+            return
+
+        adapter_self = self
+        selected_leave_type = leave_type.strip()
+        selected_leave_label = self._attendance_leave_type_label(selected_leave_type)
+
+        class AttendanceLeaveModal(discord.ui.Modal, title="BiMAP 請假申請"):
+            leave_date = discord.ui.TextInput(label="請假日期", placeholder="例如 2026-06-20", required=True, max_length=32)
+            leave_hours = discord.ui.TextInput(label="請假時數", placeholder="1 / 2 / 4 / 8", required=True, max_length=16)
+            reason = discord.ui.TextInput(label="原因", placeholder="簡要填寫原因", required=True, style=discord.TextStyle.paragraph, max_length=500)
+
+            async def on_submit(self, modal_interaction: discord.Interaction) -> None:
+                runtime = adapter_self._attendance_runtime()
+                now = adapter_self._attendance_now()
+                employee_id = str(getattr(getattr(modal_interaction, "user", None), "id", "") or "unknown")
+                employee_name = str(getattr(getattr(modal_interaction, "user", None), "display_name", "") or getattr(getattr(modal_interaction, "user", None), "name", "") or "")
+                parsed = runtime.parse_leave_submission_v3(
+                    employee_id=employee_id,
+                    fields={
+                        "leave_date": str(self.leave_date.value).strip(),
+                        "leave_type": selected_leave_type,
+                        "leave_hours": str(self.leave_hours.value).strip(),
+                        "reason": str(self.reason.value).strip(),
+                    },
+                    now=now,
+                    discord_user_name=employee_name,
+                )
+                if not parsed.get("ok"):
+                    await modal_interaction.response.send_message(parsed.get("error") or "請假資料不完整，未建立申請。", ephemeral=True)
+                    return
+                record = parsed["record"]
+                channel = getattr(modal_interaction, "channel", None)
+                guild = getattr(modal_interaction, "guild", None)
+                record.setdefault("metadata", {})
+                record["metadata"].update({
+                    "custom_id": "attendance:leave_modal:v3",
+                    "request_source": source,
+                    "selected_leave_type_label": selected_leave_label,
+                    "discord_channel_id": str(getattr(channel, "id", "")) if channel else "",
+                    "discord_guild_id": str(getattr(guild, "id", "")) if guild else "",
+                })
+                runtime.append_jsonl("leaves.jsonl", record)
+                notification = runtime.build_supervisor_notification_for_leave(record)
+                if notification:
+                    runtime.append_jsonl("notifications.jsonl", notification)
+                logger.info("[Discord] Attendance leave pending: %s %s", employee_id, record.get("leave_type"))
+                await modal_interaction.response.send_message(
+                    "已送出請假申請，狀態：待處理；此訊息不代表已核准。",
+                    ephemeral=True,
+                )
+        await interaction.response.send_modal(AttendanceLeaveModal(custom_id="attendance:leave_modal:v3"))
+
+    async def _attendance_send_correction_late_type_select_v3(self, interaction: Any) -> None:
+        if not DISCORD_AVAILABLE:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("Discord 選單 runtime 不可用，請改用文字補打卡。", ephemeral=True)
+            return
+
+        view = discord.ui.View(timeout=300)
+        select = discord.ui.Select(
+            custom_id="attendance:correction_late_type:v3",
+            placeholder="請選擇補打卡處理方式",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label="請假處理",
+                    value="leave_required",
+                    description="當天有請假，補打卡併附假別與時數",
+                ),
+                discord.SelectOption(
+                    label="告知主管特殊原因",
+                    value="supervisor_explained",
+                    description="已向主管說明（含忘記打卡）",
+                ),
+            ],
+        )
+        view.add_item(select)
+        await interaction.response.send_message(
+            "請先選擇補打卡的處理方式。兩者皆為待處理申請，不會直接建立正式出勤紀錄。",
+            view=view,
+            ephemeral=True,
+        )
+
+    async def _attendance_send_correction_modal_v3(self, interaction: Any, *, mode: str = "supervisor_explained", leave_type: str = "") -> None:
+        if not DISCORD_AVAILABLE:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("Discord modal runtime 不可用，請改用文字補打卡。", ephemeral=True)
+            return
+
+        adapter_self = self
+        mode = mode if mode in {"leave_required", "supervisor_explained"} else "supervisor_explained"
+        selected_leave_type = leave_type.strip()
+        selected_leave_label = self._attendance_leave_type_label(selected_leave_type)
+        title_suffix = {
+            "leave_required": "請假處理",
+            "supervisor_explained": "已通知主管",
+        }[mode]
+
+        async def submit_correction(modal_interaction: discord.Interaction, fields: dict) -> None:
+            runtime = adapter_self._attendance_runtime()
+            now = adapter_self._attendance_now()
+            employee_id = str(getattr(getattr(modal_interaction, "user", None), "id", "") or "unknown")
+            employee_name = str(getattr(getattr(modal_interaction, "user", None), "display_name", "") or getattr(getattr(modal_interaction, "user", None), "name", "") or "")
+            parsed = runtime.parse_correction_submission_v3(
+                employee_id=employee_id,
+                fields=fields,
+                now=now,
+                discord_user_name=employee_name,
+                late_reason_type=mode,
+            )
+            if not parsed.get("ok"):
+                await modal_interaction.response.send_message(parsed.get("error") or "補打卡資料不完整，未建立申請。", ephemeral=True)
+                return
+            record = parsed["record"]
+            message = getattr(modal_interaction, "message", None)
+            channel = getattr(modal_interaction, "channel", None)
+            guild = getattr(modal_interaction, "guild", None)
+            record.setdefault("metadata", {})
+            record["metadata"].update({
+                "custom_id": f"attendance:correction_modal:v3:{mode}",
+                "late_handling_mode": mode,
+                "selected_leave_type_label": selected_leave_label if mode == "leave_required" else None,
+                "discord_channel_id": str(getattr(channel, "id", "")) if channel else "",
+                "discord_guild_id": str(getattr(guild, "id", "")) if guild else "",
+                "panel_message_id": str(getattr(message, "id", "")) if message else "",
+            })
+            runtime.append_jsonl("corrections.jsonl", record)
+            logger.info("[Discord] Attendance correction pending: %s %s", employee_id, record.get("requested_action"))
+            await modal_interaction.response.send_message(
+                "已送出補打卡申請，狀態：待處理；不會直接建立正式出勤紀錄。",
+                ephemeral=True,
+            )
+
+        if mode == "leave_required":
+            class AttendanceCorrectionModalV3(discord.ui.Modal, title=f"BiMAP 補打卡申請｜{title_suffix}"):
+                target_date = discord.ui.TextInput(label="補打卡日期", placeholder="例如 2026-06-16", required=True, max_length=32)
+                requested_at = discord.ui.TextInput(label="補打卡時間", placeholder="例如 10:00", required=True, max_length=32)
+                leave_hours = discord.ui.TextInput(label="請假時數", placeholder="1 / 2 / 4 / 8", required=True, max_length=16)
+                reason = discord.ui.TextInput(label="補打卡原因", placeholder="例如門診回診，當日請假 4 小時", required=True, style=discord.TextStyle.paragraph, max_length=300)
+
+                async def on_submit(self, modal_interaction: discord.Interaction) -> None:
+                    await submit_correction(modal_interaction, {
+                        "target_date": str(self.target_date.value).strip(),
+                        "requested_at": str(self.requested_at.value).strip(),
+                        "leave_type": selected_leave_type,
+                        "leave_hours": str(self.leave_hours.value).strip(),
+                        "reason": str(self.reason.value).strip(),
+                        "late_reason_type": mode,
+                    })
+        else:
+            class AttendanceCorrectionModalV3(discord.ui.Modal, title=f"BiMAP 補打卡申請｜{title_suffix}"):
+                target_date = discord.ui.TextInput(label="補打卡日期", placeholder="例如 2026-06-16", required=True, max_length=32)
+                requested_at = discord.ui.TextInput(label="補打卡時間", placeholder="例如 10:00", required=True, max_length=32)
+                reason = discord.ui.TextInput(label="補打卡原因", placeholder="例如會議中無法準時打卡", required=True, style=discord.TextStyle.paragraph, max_length=300)
+                supervisor_note = discord.ui.TextInput(label="主管說明", placeholder="例如已於 Slack/LINE 通知主管", required=True, style=discord.TextStyle.paragraph, max_length=500)
+
+                async def on_submit(self, modal_interaction: discord.Interaction) -> None:
+                    await submit_correction(modal_interaction, {
+                        "target_date": str(self.target_date.value).strip(),
+                        "requested_at": str(self.requested_at.value).strip(),
+                        "reason": str(self.reason.value).strip(),
+                        "late_reason_type": mode,
+                        "late_explanation": str(self.supervisor_note.value).strip(),
+                    })
+
+        await interaction.response.send_modal(AttendanceCorrectionModalV3(custom_id=f"attendance:correction_modal:v3:{mode}"))
+
+    async def _attendance_send_correction_modal(self, interaction: Any) -> None:
+        if not DISCORD_AVAILABLE:
+            if not interaction.response.is_done():
+                await interaction.response.send_message("Discord modal runtime 不可用，請改用文字補打卡。", ephemeral=True)
+            return
+
+        adapter_self = self
+
+        class AttendanceCorrectionModal(discord.ui.Modal, title="BiMAP 補打卡申請"):
+            details = discord.ui.TextInput(
+                label="補打卡描述",
+                placeholder="例如：今天早上 9:40 到，忘記打上班卡",
+                required=True,
+                style=discord.TextStyle.paragraph,
+                max_length=500,
+            )
+            requested_action = discord.ui.TextInput(
+                label="類型（可留空）",
+                placeholder="上班 / 下班 / 休息開始 / 休息結束",
+                required=False,
+                max_length=32,
+            )
+            requested_at = discord.ui.TextInput(
+                label="時間（可留空）",
+                placeholder="例如：今天 09:30、昨天 18:05、6/5 09:40",
+                required=False,
+                max_length=64,
+            )
+            reason = discord.ui.TextInput(
+                label="原因（可留空）",
+                placeholder="例如：忘記打卡、外出會議後補登",
+                required=False,
+                style=discord.TextStyle.paragraph,
+                max_length=500,
+            )
+
+            async def on_submit(self, modal_interaction: discord.Interaction) -> None:
+                runtime = adapter_self._attendance_runtime()
+                now = adapter_self._attendance_now()
+                employee_id = str(getattr(getattr(modal_interaction, "user", None), "id", "") or "unknown")
+                employee_name = str(getattr(getattr(modal_interaction, "user", None), "display_name", "") or getattr(getattr(modal_interaction, "user", None), "name", "") or "")
+                fields = {
+                    "details": str(self.details.value).strip(),
+                    "requested_action": str(self.requested_action.value).strip(),
+                    "requested_at": str(self.requested_at.value).strip(),
+                    "reason": str(self.reason.value).strip(),
+                }
+                parsed = runtime.parse_correction_submission(
+                    employee_id=employee_id,
+                    fields=fields,
+                    now=now,
+                    discord_user_name=employee_name,
+                )
+                if not parsed.get("ok"):
+                    missing_labels = {
+                        "requested_action": "補打卡類型",
+                        "requested_at": "補打卡時間",
+                    }
+                    logger.info("[Discord] Attendance correction parse failed: user=%s fields=%s parsed=%s", employee_id, fields, parsed)
+                    missing = "、".join(missing_labels.get(item, item) for item in parsed.get("missing_fields", []))
+                    await modal_interaction.response.send_message(
+                        f"補打卡內容仍無法辨識：{missing or '必要欄位'}。請補充後重新送出；未建立申請。",
+                        ephemeral=True,
+                    )
+                    return
+                record = parsed["record"]
+                if runtime.is_future_time(record.get("requested_at", ""), now=now):
+                    await modal_interaction.response.send_message(
+                        "補打卡時間不可晚於目前時間。未建立申請。",
+                        ephemeral=True,
+                    )
+                    return
+                message = getattr(modal_interaction, "message", None)
+                channel = getattr(modal_interaction, "channel", None)
+                guild = getattr(modal_interaction, "guild", None)
+                record.setdefault("metadata", {})
+                record["metadata"].update({
+                    "discord_user_id": employee_id,
+                    "discord_channel_id": str(getattr(channel, "id", "")) if channel else "",
+                    "discord_guild_id": str(getattr(guild, "id", "")) if guild else "",
+                    "panel_message_id": str(getattr(message, "id", "")) if message else "",
+                })
+                runtime.append_jsonl("corrections.jsonl", record)
+                logger.info("[Discord] Attendance correction pending: %s %s", employee_id, record.get("requested_action"))
+                await modal_interaction.response.send_message(
+                    "已建立補打卡申請，狀態：待審核。這不是正式考勤紀錄，需核准後才會轉為正式考勤。",
+                    ephemeral=True,
+                )
+
+        await interaction.response.send_modal(AttendanceCorrectionModal())
+
+    def _attendance_normalize_requested_at(self, raw: str) -> str | None:
+        return self._attendance_runtime().normalize_requested_at(raw)
 
     # ------------------------------------------------------------------
     # Auto-thread helpers
