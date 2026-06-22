@@ -4452,6 +4452,8 @@ class DiscordAdapter(BasePlatformAdapter):
         custom_id = data.get("custom_id")
         if not custom_id:
             return False
+        if custom_id.startswith("attendance:"):
+            logger.info("[Discord] Attendance interaction received: %s", custom_id)
         if custom_id == "attendance:leave_request:v3":
             await self._attendance_send_leave_type_select_v3(interaction)
             return True
@@ -4490,6 +4492,7 @@ class DiscordAdapter(BasePlatformAdapter):
         if custom_id not in self._ATTENDANCE_ACTIONS:
             return False
 
+        await self._attendance_defer_if_possible(interaction)
         _workflow_id, action, label = self._ATTENDANCE_ACTIONS[custom_id]
         runtime = self._attendance_runtime()
         now = self._attendance_now()
@@ -4501,8 +4504,7 @@ class DiscordAdapter(BasePlatformAdapter):
         else:
             ok, reason = self._attendance_validate_action(employee_id=employee_id, action=action, panel_date=panel_date)
         if not ok:
-            if not interaction.response.is_done():
-                await interaction.response.send_message(reason, ephemeral=True)
+            await self._attendance_reply(interaction, reason or "考勤規則未通過，未建立正式考勤紀錄。")
             return True
 
         message = getattr(interaction, "message", None)
@@ -4545,11 +4547,44 @@ class DiscordAdapter(BasePlatformAdapter):
                 reply = f"已完成{label}。今日預設記錄 8 小時工作 + 1 小時午休。"
             else:
                 reply = f"已建立正式考勤紀錄：{label}（{self._attendance_iso(now)}）"
-            await interaction.response.send_message(
-                reply,
-                ephemeral=True,
-            )
+            await self._attendance_reply(interaction, reply)
+        else:
+            if action in {"daily_attendance", "field_work"}:
+                reply = f"已完成{label}。今日預設記錄 8 小時工作 + 1 小時午休。"
+            else:
+                reply = f"已建立正式考勤紀錄：{label}（{self._attendance_iso(now)}）"
+            await self._attendance_reply(interaction, reply)
         return True
+
+    async def _attendance_defer_if_possible(self, interaction: Any) -> None:
+        """ACK attendance event buttons immediately before disk/runtime work.
+
+        Public panels are posted through REST and have no in-process View. If
+        loading the package runtime or reading append-only logs takes too long,
+        Discord shows「交互失敗」even though the handler eventually runs. Defer
+        only event buttons; select/menu and modal entrypoints must use their
+        initial response to show the next UI surface.
+        """
+        response = getattr(interaction, "response", None)
+        if not response or response.is_done():
+            return
+        defer = getattr(response, "defer", None)
+        if not defer:
+            return
+        try:
+            await defer(ephemeral=True, thinking=True)
+        except TypeError:
+            await defer(ephemeral=True)
+
+    async def _attendance_reply(self, interaction: Any, message: str) -> None:
+        response = getattr(interaction, "response", None)
+        if response and not response.is_done():
+            await response.send_message(message, ephemeral=True)
+            return
+        followup = getattr(interaction, "followup", None)
+        send = getattr(followup, "send", None) if followup else None
+        if send:
+            await send(message, ephemeral=True)
 
     def _attendance_leave_type_label(self, leave_type: str) -> str:
         for label, value in _ATTENDANCE_LEAVE_TYPE_OPTIONS:

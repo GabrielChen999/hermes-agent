@@ -17,11 +17,16 @@ from plugins.platforms.discord.adapter import DiscordAdapter
 
 class _Response:
     def __init__(self):
+        self._done = False
         self.send_message = AsyncMock()
         self.send_modal = AsyncMock()
+        self.defer = AsyncMock(side_effect=self._mark_done)
+
+    async def _mark_done(self, **_kwargs):
+        self._done = True
 
     def is_done(self):
-        return False
+        return self._done
 
 
 def _make_adapter(monkeypatch, tmp_path, *, now: datetime | None = None):
@@ -42,6 +47,7 @@ def _make_interaction(custom_id: str, *, user_id: str = "42"):
     return SimpleNamespace(
         user=user,
         response=_Response(),
+        followup=SimpleNamespace(send=AsyncMock()),
         channel=SimpleNamespace(id=123, name="考勤"),
         channel_id=123,
         guild=SimpleNamespace(id=456),
@@ -60,9 +66,10 @@ class TestAttendanceV3ButtonInteractions:
         handled = await adapter._handle_attendance_interaction(interaction)
 
         assert handled is True
-        interaction.response.send_message.assert_called_once()
-        assert "已完成今日打卡" in interaction.response.send_message.call_args.args[0]
-        assert interaction.response.send_message.call_args.kwargs["ephemeral"] is True
+        interaction.response.defer.assert_called_once_with(ephemeral=True, thinking=True)
+        interaction.followup.send.assert_called_once()
+        assert "已完成今日打卡" in interaction.followup.send.call_args.args[0]
+        assert interaction.followup.send.call_args.kwargs["ephemeral"] is True
         lines = (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()
         record = json.loads(lines[-1])
         assert record["record_type"] == "attendance_event"
@@ -79,8 +86,9 @@ class TestAttendanceV3ButtonInteractions:
         handled = await adapter._handle_attendance_interaction(interaction)
 
         assert handled is True
-        interaction.response.send_message.assert_called_once()
-        assert "補打卡" in interaction.response.send_message.call_args.args[0]
+        interaction.response.defer.assert_called_once_with(ephemeral=True, thinking=True)
+        interaction.followup.send.assert_called_once()
+        assert "補打卡" in interaction.followup.send.call_args.args[0]
         assert not (tmp_path / "events.jsonl").exists()
 
     @pytest.mark.asyncio
@@ -92,7 +100,8 @@ class TestAttendanceV3ButtonInteractions:
         handled = await adapter._handle_attendance_interaction(interaction)
 
         assert handled is True
-        interaction.response.send_message.assert_called_once()
+        interaction.response.defer.assert_called_once_with(ephemeral=True, thinking=True)
+        interaction.followup.send.assert_called_once()
         lines = (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()
         record = json.loads(lines[-1])
         assert record["action"] == "field_work"
